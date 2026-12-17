@@ -96,7 +96,9 @@ allocproc(void)
 found:
   p->state = EMBRYO;
   p->pid = nextpid++;
-  p->cpu_ticks = 0;
+  p->queue_wait = p->continuous_wait = 0;
+  p->cpu_ticks = p->promotions = 0;
+  p->boosted = 0;
 
   release(&ptable.lock);
 
@@ -347,12 +349,15 @@ int sys_getschedinfo(void){
     return -1;
   }
   current = p->info;
+  if(p->boosted)
+    current.queue = 0;
   release(&ptable.lock);
   return copyout(myproc()->pgdir, (uint)info, &current, sizeof(current));
 }
 
 static void movequeue(struct proc *p, int queue){
   p->info.queue = queue;
+  p->queue_wait = 0;
   p->remaining = 0;
   p->order = ++next_order;
 }
@@ -360,7 +365,7 @@ static void movequeue(struct proc *p, int queue){
 static int setsched(struct proc *p, int call, int value){
   struct sched_info *s = &p->info;
 
-  if(call == SYS_setqueue && value <= 3){
+  if(call == SYS_setqueue && value <= 3 && !p->boosted){
     if(value != s->queue)
       movequeue(p, value);
   } else if(call == SYS_setpriority && value <= 9){
@@ -402,6 +407,18 @@ void schedtick(void){
       p->cpu_ticks++;
       p->remaining--;
     }
+    if(p->state != RUNNABLE || p->boosted)
+      continue;
+    p->queue_wait++;
+    p->continuous_wait++;
+    int q = p->info.queue;
+    if(VICE_VERSION >= 3 && p->continuous_wait >= 250){
+      p->boosted = 1;
+      p->boost_tick = ticks;
+    } else if(VICE_VERSION >= 2 && q > 0 && p->queue_wait >= 100){
+      movequeue(p, q-1);
+      p->promotions++;
+    }
   }
   release(&ptable.lock);
 }
@@ -412,7 +429,7 @@ int preempt(void){
   if(myproc()->remaining <= 0)
     return 1;
   for(p = ptable.proc; p < &ptable.proc[NPROC]; p++)
-    if(p->state == RUNNABLE && p->info.queue == 0)
+    if(p->state == RUNNABLE && (p->boosted || p->info.queue == 0))
       return 1;
   return 0;
 }
@@ -436,13 +453,19 @@ static struct proc *lottery(int total){
 }
 
 static struct proc *choose(void){
-  struct proc *p, *priority = 0, *weighted = 0;
+  struct proc *p, *boost = 0, *priority = 0, *weighted = 0;
   struct proc *groups[8] = {0};
   int total = 0, i;
 
   for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
     if(p->state != RUNNABLE)
       continue;
+    if(p->boosted){
+      if(!boost || p->boost_tick < boost->boost_tick ||
+         (p->boost_tick == boost->boost_tick && p->pid < boost->pid))
+        boost = p;
+      continue;
+    }
     struct sched_info *s = &p->info;
     int g = s->group_id;
     switch(s->queue){
@@ -464,6 +487,8 @@ static struct proc *choose(void){
       break;
     }
   }
+  if(boost)
+    return boost;
   if(priority)
     return priority;
   if(weighted)
@@ -498,7 +523,8 @@ scheduler(void)
     acquire(&ptable.lock);
     p = choose();
     if(p){
-      int queue = p->info.queue;
+      int queue = p->boosted ? 0 : p->info.queue;
+      p->queue_wait = p->continuous_wait = 0;
       p->remaining = queue == 1 ? 2 * p->info.weight : 1;
       if(queue == 2)
         last_group = p->info.group_id;
@@ -512,6 +538,8 @@ scheduler(void)
 
       swtch(&(c->scheduler), p->context);
       switchkvm();
+      if(p->boosted)
+        p->boosted = 0;
 
       // Process is done running for now.
       // It should have changed its p->state before coming back.

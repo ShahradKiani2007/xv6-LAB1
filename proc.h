@@ -42,7 +42,12 @@ struct proc {
   int system;
   uint order;
   int remaining;
+  int queue_wait;
+  int continuous_wait;
   int cpu_ticks;
+  int promotions;
+  int boosted;
+  uint boost_tick;
   uint sz;                     // Size of process memory (bytes)
   pde_t* pgdir;                // Page table
   char *kstack;                // Bottom of kernel stack for this process
