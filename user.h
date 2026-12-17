@@ -1,3 +1,5 @@
+#include "sched.h"
+
 struct stat;
 struct rtcdate;
 
@@ -37,3 +39,10 @@ void* memset(void*, int, uint);
 void* malloc(uint);
 void free(void*);
 int atoi(const char*);
+
+int setqueue(int, int);
+int setpriority(int, int);
+int setweight(int, int);
+int setgroup(int, int);
+int settickets(int, int);
+int getschedinfo(int, struct sched_info*);

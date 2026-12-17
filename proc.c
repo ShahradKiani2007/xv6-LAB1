@@ -6,6 +6,7 @@
 #include "x86.h"
 #include "proc.h"
 #include "spinlock.h"
+#include "syscall.h"
 
 struct {
   struct spinlock lock;
@@ -324,6 +325,74 @@ wait(void)
 }
 
 //PAGEBREAK: 42
+static struct proc *findpid(int pid){
+  struct proc *p;
+
+  for(p = ptable.proc; p < &ptable.proc[NPROC]; p++)
+    if(p->state != UNUSED && p->state != EMBRYO && p->pid == pid)
+      return p;
+  return 0;
+}
+
+int sys_getschedinfo(void){
+  int pid;
+  struct sched_info *info, current;
+
+  if(argint(0, &pid) < 0 || argptr(1, (char**)&info, sizeof(*info)) < 0 || !info)
+    return -1;
+  acquire(&ptable.lock);
+  struct proc *p = findpid(pid);
+  if(!p){
+    release(&ptable.lock);
+    return -1;
+  }
+  current = p->info;
+  release(&ptable.lock);
+  return copyout(myproc()->pgdir, (uint)info, &current, sizeof(current));
+}
+
+static void movequeue(struct proc *p, int queue){
+  p->info.queue = queue;
+  p->remaining = 0;
+  p->order = ++next_order;
+}
+
+static int setsched(struct proc *p, int call, int value){
+  struct sched_info *s = &p->info;
+
+  if(call == SYS_setqueue && value <= 3){
+    if(value != s->queue)
+      movequeue(p, value);
+  } else if(call == SYS_setpriority && value <= 9){
+    if(s->queue == 0 && value != s->priority)
+      p->order = ++next_order;
+    s->priority = value;
+  } else if(call == SYS_setweight && value >= 1 && value <= 4){
+    s->weight = value;
+  } else if(call == SYS_setgroup && value <= 7){
+    if(s->queue == 2 && value != s->group_id)
+      p->order = ++next_order;
+    s->group_id = value;
+  } else if(call == SYS_settickets && value >= 1 && value <= 100){
+    s->tickets = value;
+  } else {
+    return -1;
+  }
+  return 0;
+}
+
+int sys_setsched(void){
+  int pid, value, call = myproc()->tf->eax;
+
+  if(argint(0, &pid) < 0 || argint(1, &value) < 0 || value < 0)
+    return -1;
+  acquire(&ptable.lock);
+  struct proc *p = findpid(pid);
+  int result = p ? setsched(p, call, value) : -1;
+  release(&ptable.lock);
+  return result;
+}
+
 void schedtick(void){
   struct proc *p;
 
