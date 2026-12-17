@@ -13,6 +13,13 @@ struct {
 } ptable;
 
 static struct proc *initproc;
+static uint next_order;
+static int last_group = 7;
+
+static void ready(struct proc *p){
+  p->state = RUNNABLE;
+  p->order = ++next_order;
+}
 
 int nextpid = 1;
 extern void forkret(void);
@@ -88,6 +95,7 @@ allocproc(void)
 found:
   p->state = EMBRYO;
   p->pid = nextpid++;
+  p->cpu_ticks = 0;
 
   release(&ptable.lock);
 
@@ -126,6 +134,8 @@ userinit(void)
   p = allocproc();
   
   initproc = p;
+  p->system = 1;
+  p->info = (struct sched_info){0, 0, 1, 0, 10};
   if((p->pgdir = setupkvm()) == 0)
     panic("userinit: out of memory?");
   inituvm(p->pgdir, _binary_initcode_start, (int)_binary_initcode_size);
@@ -148,7 +158,7 @@ userinit(void)
   // because the assignment might not be atomic.
   acquire(&ptable.lock);
 
-  p->state = RUNNABLE;
+  ready(p);
 
   release(&ptable.lock);
 }
@@ -214,7 +224,9 @@ fork(void)
 
   acquire(&ptable.lock);
 
-  np->state = RUNNABLE;
+  np->info = curproc->info;
+  np->system = curproc->system;
+  ready(np);
 
   release(&ptable.lock);
 
@@ -312,6 +324,89 @@ wait(void)
 }
 
 //PAGEBREAK: 42
+void schedtick(void){
+  struct proc *p;
+
+  acquire(&ptable.lock);
+  for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
+    if(p->state == RUNNING){
+      p->cpu_ticks++;
+      p->remaining--;
+    }
+  }
+  release(&ptable.lock);
+}
+
+int preempt(void){
+  struct proc *p;
+
+  if(myproc()->remaining <= 0)
+    return 1;
+  for(p = ptable.proc; p < &ptable.proc[NPROC]; p++)
+    if(p->state == RUNNABLE && p->info.queue == 0)
+      return 1;
+  return 0;
+}
+
+static struct proc *lottery(int total){
+  static uint seed = 1;
+  struct proc *p;
+
+  seed ^= seed << 13;
+  seed ^= seed >> 17;
+  seed ^= seed << 5;
+  int ticket = seed % total;
+  for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
+    if(p->state == RUNNABLE && p->info.queue == 3){
+      ticket -= p->info.tickets;
+      if(ticket < 0)
+        return p;
+    }
+  }
+  return 0;
+}
+
+static struct proc *choose(void){
+  struct proc *p, *priority = 0, *weighted = 0;
+  struct proc *groups[8] = {0};
+  int total = 0, i;
+
+  for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
+    if(p->state != RUNNABLE)
+      continue;
+    struct sched_info *s = &p->info;
+    int g = s->group_id;
+    switch(s->queue){
+    case 0:
+      if(!priority || s->priority < priority->info.priority ||
+         (s->priority == priority->info.priority && p->order < priority->order))
+        priority = p;
+      break;
+    case 1:
+      if(!weighted || p->order < weighted->order)
+        weighted = p;
+      break;
+    case 2:
+      if(!groups[g] || p->order < groups[g]->order)
+        groups[g] = p;
+      break;
+    case 3:
+      total += s->tickets;
+      break;
+    }
+  }
+  if(priority)
+    return priority;
+  if(weighted)
+    return weighted;
+  for(i = 1; i <= 8; i++){
+    int g = (last_group + i) % 8;
+    if(groups[g])
+      return groups[g];
+  }
+  return total ? lottery(total) : 0;
+}
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -332,9 +427,12 @@ scheduler(void)
 
     // Loop over process table looking for process to run.
     acquire(&ptable.lock);
-    for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
-      if(p->state != RUNNABLE)
-        continue;
+    p = choose();
+    if(p){
+      int queue = p->info.queue;
+      p->remaining = queue == 1 ? 2 * p->info.weight : 1;
+      if(queue == 2)
+        last_group = p->info.group_id;
 
       // Switch to chosen process.  It is the process's job
       // to release ptable.lock and then reacquire it
@@ -386,7 +484,7 @@ void
 yield(void)
 {
   acquire(&ptable.lock);  //DOC: yieldlock
-  myproc()->state = RUNNABLE;
+  ready(myproc());
   sched();
   release(&ptable.lock);
 }
@@ -461,7 +559,7 @@ wakeup1(void *chan)
 
   for(p = ptable.proc; p < &ptable.proc[NPROC]; p++)
     if(p->state == SLEEPING && p->chan == chan)
-      p->state = RUNNABLE;
+      ready(p);
 }
 
 // Wake up all processes sleeping on chan.
@@ -487,7 +585,7 @@ kill(int pid)
       p->killed = 1;
       // Wake process from sleep if necessary.
       if(p->state == SLEEPING)
-        p->state = RUNNABLE;
+        ready(p);
       release(&ptable.lock);
       return 0;
     }
