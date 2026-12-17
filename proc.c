@@ -327,6 +327,41 @@ wait(void)
 }
 
 //PAGEBREAK: 42
+static struct sched_event history[TRACE_SIZE];
+static int next_event, count;
+
+static void record(struct proc *p, int type, int from, int to){
+  history[next_event] = (struct sched_event){ticks, p->pid, type, from, to};
+  next_event = (next_event + 1) % TRACE_SIZE;
+  if(count < TRACE_SIZE)
+    count++;
+}
+
+int sys_getschedtrace(void){
+  struct sched_event *events;
+  pde_t *pgdir = myproc()->pgdir;
+  int n;
+
+  if(argint(1, &n) < 0 || n < 0)
+    return -1;
+  acquire(&ptable.lock);
+  if(n > count)
+    n = count;
+  int first = (next_event + TRACE_SIZE - n) % TRACE_SIZE;
+  int tail = TRACE_SIZE - first;
+  if(tail > n)
+    tail = n;
+  if(argptr(0, (char**)&events, n * sizeof(*events)) < 0 || !events)
+    n = -1;
+  else if(copyout(pgdir, (uint)events, history + first, tail * sizeof(*events)) < 0)
+    n = -1;
+  else if(n > tail && copyout(pgdir, (uint)(events + tail), history,
+                               (n - tail) * sizeof(*events)) < 0)
+    n = -1;
+  release(&ptable.lock);
+  return n;
+}
+
 static struct proc *findpid(int pid){
   struct proc *p;
 
@@ -415,9 +450,11 @@ void schedtick(void){
     if(VICE_VERSION >= 3 && p->continuous_wait >= 250){
       p->boosted = 1;
       p->boost_tick = ticks;
+      record(p, BOOST_START, q, 0);
     } else if(VICE_VERSION >= 2 && q > 0 && p->queue_wait >= 100){
       movequeue(p, q-1);
       p->promotions++;
+      record(p, AGING, q, q-1);
     }
   }
   release(&ptable.lock);
@@ -524,6 +561,7 @@ scheduler(void)
     p = choose();
     if(p){
       int queue = p->boosted ? 0 : p->info.queue;
+      record(p, DISPATCH, queue, queue);
       p->queue_wait = p->continuous_wait = 0;
       p->remaining = queue == 1 ? 2 * p->info.weight : 1;
       if(queue == 2)
@@ -538,8 +576,10 @@ scheduler(void)
 
       swtch(&(c->scheduler), p->context);
       switchkvm();
-      if(p->boosted)
+      if(p->boosted){
         p->boosted = 0;
+        record(p, BOOST_END, 0, p->info.queue);
+      }
 
       // Process is done running for now.
       // It should have changed its p->state before coming back.

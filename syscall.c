@@ -106,6 +106,7 @@ extern int sys_uptime(void);
 
 extern int sys_setsched(void);
 extern int sys_getschedinfo(void);
+extern int sys_getschedtrace(void);
 
 static int (*syscalls[])(void) = {
 [SYS_fork]    sys_fork,
@@ -135,6 +136,7 @@ static int (*syscalls[])(void) = {
 [SYS_setgroup] sys_setsched,
 [SYS_settickets] sys_setsched,
 [SYS_getschedinfo] sys_getschedinfo,
+[SYS_getschedtrace] sys_getschedtrace,
 };
 
 void
