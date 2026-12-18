@@ -177,6 +177,7 @@ UPROGS=\
 	_mkdir\
 	_rm\
 	_schedtrace\
+	_schedtest\
 	_sh\
 	_stressfs\
 	_usertests\
